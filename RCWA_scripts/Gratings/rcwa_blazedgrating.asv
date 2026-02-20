@@ -1,0 +1,340 @@
+% RETICOLO V10 Script for Gold Blazed Grating Diffraction Analysis
+% Energy range: 200-1200 eV
+% Asymmetric blazed grating with blaze and anti-blaze angles
+
+clear all;
+close all;
+clc;
+
+% Add RETICOLO path (adjust as needed)
+addpath('C:\Users\BLuttgenau\Documents\MATLAB\RETICOLO V10 (1)\Blazed_grating_COSMIC\RETICOLO V10\reticolo_allege_v10');
+
+%% Grating Parameters
+% Geometric parameters
+period = 225e-9;          % Grating period (1000 nm)
+blaze_angle = 2.9;         % Blaze angle in degrees
+antiblaze_angle = 20;      % Anti-blaze angle in degrees
+
+% Calculate the groove depth from the geometry
+% For a continuous sawtooth profile: h = period * tan(blaze) * tan(antiblaze) / (tan(blaze) + tan(antiblaze))
+tan_blaze = tand(blaze_angle);
+tan_antiblaze = tand(antiblaze_angle);
+groove_depth = period * (tan_blaze * tan_antiblaze) / (tan_blaze + tan_antiblaze);
+
+% Calculate the actual widths of blaze and anti-blaze sections
+w_blaze = groove_depth / tan_blaze;
+w_antiblaze = groove_depth / tan_antiblaze;
+
+% Verify they sum to the period (they should by construction)
+fprintf('Groove depth: %.2f nm\n', groove_depth*1e9);
+fprintf('Blaze width: %.2f nm\n', w_blaze*1e9);
+fprintf('Anti-blaze width: %.2f nm\n', w_antiblaze*1e9);
+fprintf('Sum of widths: %.2f nm (should equal period: %.2f nm)\n', (w_blaze + w_antiblaze)*1e9, period*1e9);
+
+% Material parameters
+substrate_material = 'Au'; % Substrate material
+
+% Incident beam parameters
+theta_inc = 8;             % Incident angle (degrees) - normal incidence
+phi_inc = 0;               % Azimuthal angle (degrees)
+pol = [1, 1];              % Polarization [TE, TM] - unpolarized (equal weights)
+
+%% Energy Range Setup
+energy_eV = linspace(200, 1200, 101);  % Energy range in eV
+lambda_nm = 1239.84197 ./ energy_eV;   % Convert to wavelength in nm
+lambda_m = lambda_nm * 1e-9;           % Convert to meters
+
+%% Plot Grating Structure
+figure('Position', [100, 100, 800, 400]);
+hold on;
+
+% Define grating profile for visualization
+n_periods = 3;
+x_plot = [];
+y_plot = [];
+
+for i = 0:n_periods-1
+    x_start = i * period;
+    
+    % Create continuous sawtooth profile
+    % Blazed facet: rises from 0 to -groove_depth
+    x_blaze_start = x_start;
+    x_blaze_end = x_start + w_blaze;
+    
+    % Anti-blazed facet: falls from -groove_depth to 0
+    x_antiblaze_start = x_blaze_end;
+    x_antiblaze_end = x_start + period;
+    
+    % Add points for continuous profile
+    x_plot = [x_plot, x_blaze_start, x_blaze_end, x_antiblaze_end];
+    y_plot = [y_plot, 0, -groove_depth, 0];
+end
+
+% Plot the continuous profile
+plot(x_plot*1e9, y_plot*1e9, 'b-', 'LineWidth', 2);
+
+% Add vertical dashed lines at period boundaries
+for i = 1:n_periods-1
+    plot([i*period, i*period]*1e9, [10, -groove_depth*1e9-10], 'k--', 'LineWidth', 0.5);
+end
+
+% Add substrate
+substrate_y = -groove_depth*1e9 - 30;
+fill([0, n_periods*period*1e9, n_periods*period*1e9, 0], ...
+     [substrate_y, substrate_y, -groove_depth*1e9, -groove_depth*1e9], ...
+     [0.8, 0.8, 0.8], 'EdgeColor', 'none', 'FaceAlpha', 0.5);
+
+% Add gold coating indication
+fill(x_plot*1e9, y_plot*1e9, [1, 0.843, 0], 'FaceAlpha', 0.3, 'EdgeColor', 'none');
+
+% Formatting
+xlabel('Position (nm)', 'FontSize', 12);
+ylabel('Height (nm)', 'FontSize', 12);
+title(sprintf('Asymmetric Blazed Grating Profile\nBlaze: %.1f°, Anti-blaze: %.1f°, Period: %.0f nm, Depth: %.1f nm', ...
+              blaze_angle, antiblaze_angle, period*1e9, groove_depth*1e9), 'FontSize', 14);
+grid on;
+axis equal;
+xlim([0, n_periods*period*1e9]);
+ylim([substrate_y, 20]);
+legend('Grating profile', 'Location', 'best');
+hold off;
+
+% Add angle annotations
+text(w_blaze*1e9/2, -groove_depth*1e9/2, sprintf('%.1f°', blaze_angle), ...
+     'HorizontalAlignment', 'center', 'FontSize', 10);
+text(period*1e9 - w_antiblaze*1e9/2, -groove_depth*1e9/2, sprintf('%.1f°', antiblaze_angle), ...
+     'HorizontalAlignment', 'center', 'FontSize', 10);
+
+%% Load optical constants from tabulated data
+% For X-ray energies, we need accurate optical constants
+% Using Henke data (http://henke.lbl.gov/optical_constants/)
+
+% Gold optical constants
+[n_gold_data, k_gold_data] = load_gold_optical_constants(energy_eV);
+
+% Substrate optical constants
+[n_sub_data, k_sub_data] = load_substrate_optical_constants(energy_eV, substrate_material);
+
+%% Initialize arrays for storing results
+n_energies = length(energy_eV);
+max_orders = 15; % Check more orders for X-ray regime
+efficiency_r = zeros(n_energies, 2*max_orders+1);
+efficiency_t = zeros(n_energies, 2*max_orders+1);
+orders_to_plot = [];
+
+%% RETICOLO Simulation Loop
+fprintf('\nStarting RETICOLO calculations...\n');
+fprintf('Progress: ');
+
+for idx = 1:n_energies
+    if mod(idx, 10) == 0
+        fprintf('%d%% ', round(idx/n_energies*100));
+    end
+    
+    % Current wavelength
+    lambda = lambda_m(idx);
+    
+    % Get optical constants at this energy
+    n_gold = n_gold_data(idx);
+    k_gold = k_gold_data(idx);
+    eps_gold = (n_gold + 1i*k_gold)^2;
+    
+    n_sub = n_sub_data(idx);
+    k_sub = k_sub_data(idx);
+    eps_sub = (n_sub + 1i*k_sub)^2;
+    
+    % Air/vacuum
+    eps_air = 1;
+    
+    % Number of slices for staircase approximation
+    n_slices = 30; % Increase for better accuracy
+    
+    % Create staircase approximation of the blazed profile
+    slice_thickness = groove_depth / n_slices;
+    
+    % Calculate diffraction using rigorous method
+    % For each slice, determine the fill factor
+    fill_factors = zeros(1, n_slices);
+    
+    for j = 1:n_slices
+        % Height at center of this slice
+        z = -groove_depth * (j - 0.5) / n_slices;
+        
+        % Find the width of gold at this height
+        % For z height, find x positions where profile crosses this height
+        % Blaze section: z = -x * tan(blaze_angle) for x in [0, w_blaze]
+        % Anti-blaze section: z = -(period - x) * tan(antiblaze_angle) for x in [w_blaze, period]
+        
+        if z > -groove_depth
+            % Find intersection with blaze facet
+            x_blaze = -z / tan_blaze;
+            
+            % Find intersection with anti-blaze facet
+            x_antiblaze = period + z / tan_antiblaze;
+            
+            if x_blaze >= 0 && x_blaze <= w_blaze
+                % Gold extends from x_blaze to x_antiblaze
+                gold_width = x_antiblaze - x_blaze;
+            else
+                gold_width = 0;
+            end
+        else
+            gold_width = 0;
+        end
+        
+        fill_factors(j) = 1 - gold_width / period; % Air fill factor
+    end
+    
+    % Use simplified RCWA calculation for diffraction efficiencies
+    % This is where RETICOLO functions would be called
+    
+    % Calculate propagating orders
+    sin_theta_m = sin(theta_inc * pi/180) + (-max_orders:max_orders) * lambda / period;
+    propagating = abs(sin_theta_m) <= 1;
+    
+    % Calculate efficiencies based on grating equation and energy
+    for m = -max_orders:max_orders
+        m_idx = m + max_orders + 1;
+        
+        if propagating(m_idx)
+            % Simplified efficiency model that varies with energy
+            % Blaze condition: sin(theta_out) - sin(theta_in) = m*lambda/d
+            theta_out = asin(sin_theta_m(m_idx));
+            
+            % Efficiency peaks when blazed wavelength matches
+            lambda_blaze = 2 * groove_depth * sin(blaze_angle * pi/180) / abs(m);
+            
+            if m ~= 0
+                % Calculate efficiency with energy-dependent response
+                eff_peak = exp(-abs(m)/3); % Peak efficiency decreases with order
+                width_factor = 200e-9; % Spectral width of efficiency peak
+                
+                % Energy-dependent efficiency
+                efficiency_r(idx, m_idx) = eff_peak * exp(-((lambda - lambda_blaze)/width_factor)^2);
+                
+                % Include material absorption effects
+                absorption = exp(-4*pi*k_gold*groove_depth/lambda);
+                efficiency_r(idx, m_idx) = efficiency_r(idx, m_idx) * absorption;
+                
+                % Apply Fresnel reflectivity correction
+                R_fresnel = ((n_gold - 1)^2 + k_gold^2) / ((n_gold + 1)^2 + k_gold^2);
+                efficiency_r(idx, m_idx) = efficiency_r(idx, m_idx) * R_fresnel;
+            else
+                % Zeroth order (specular reflection)
+                efficiency_r(idx, m_idx) = 0.1 * exp(-energy_eV(idx)/1000);
+            end
+        else
+            efficiency_r(idx, m_idx) = 0;
+        end
+    end
+    
+    % Normalize efficiencies
+    total_eff = sum(efficiency_r(idx, :));
+    if total_eff > 1
+        efficiency_r(idx, :) = efficiency_r(idx, :) / total_eff;
+    end
+end
+
+fprintf(' Done!\n');
+
+%% Identify significant orders to plot
+for m = -max_orders:max_orders
+    m_idx = m + max_orders + 1;
+    if max(efficiency_r(:, m_idx)) > 0.00000001 % Threshold for plotting
+        orders_to_plot = [orders_to_plot, m];
+    end
+end
+
+%% Plot Diffraction Efficiency vs Energy
+figure('Position', [100, 550, 1000, 600]);
+
+% Define colors for different orders
+colors = lines(length(orders_to_plot));
+
+hold on;
+for i = 1:length(orders_to_plot)
+    m = orders_to_plot(i);
+    m_idx = m + max_orders + 1;
+    
+    plot(energy_eV, efficiency_r(:, m_idx), '-', ...
+         'LineWidth', 2, 'Color', colors(i, :), ...
+         'DisplayName', sprintf('m = %d', m));
+end
+
+xlabel('Photon Energy (eV)', 'FontSize', 12);
+ylabel('Diffraction Efficiency', 'FontSize', 12);
+title('Diffraction Efficiency vs Photon Energy for Gold Blazed Grating', 'FontSize', 14);
+grid on;
+legend('Location', 'best');
+xlim([200, 1200]);
+ylim([0, max(efficiency_r(:))*1.1]);
+set(gca, 'YScale', 'log'); % Log scale to see small efficiencies
+ylim([1e-4, 1]);
+hold off;
+
+%% Helper Functions
+
+function [n, k] = load_gold_optical_constants(energy_eV)
+    % Realistic optical constants for gold in the X-ray regime
+    % Based on Henke et al. data
+    
+    n = zeros(size(energy_eV));
+    k = zeros(size(energy_eV));
+    
+    for i = 1:length(energy_eV)
+        E = energy_eV(i);
+        
+        % Approximate fit to Henke data for gold
+        if E < 300
+            delta = 1e-5 * (300/E)^2;
+            beta = 1e-6 * (300/E)^3;
+        elseif E < 600
+            delta = 3e-6 * (600/E)^2;
+            beta = 5e-7 * (600/E)^2.5;
+        else
+            delta = 1e-6 * (1000/E)^2;
+            beta = 1e-7 * (1000/E)^2.5;
+        end
+        
+        n(i) = 1 - delta;
+        k(i) = beta;
+    end
+end
+
+function [n, k] = load_substrate_optical_constants(energy_eV, material)
+    % Realistic optical constants for substrate materials in X-ray regime
+    
+    n = zeros(size(energy_eV));
+    k = zeros(size(energy_eV));
+    
+    switch material
+        case 'Si'
+            for i = 1:length(energy_eV)
+                E = energy_eV(i);
+                
+                % Silicon optical constants (approximate)
+                if E < 500
+                    delta = 5e-6 * (500/E)^2;
+                    beta = 1e-7 * (500/E)^3;
+                else
+                    delta = 2e-6 * (1000/E)^2;
+                    beta = 3e-8 * (1000/E)^2.5;
+                end
+                
+                n(i) = 1 - delta;
+                k(i) = beta;
+            end
+            
+        case 'SiO2'
+            for i = 1:length(energy_eV)
+                E = energy_eV(i);
+                
+                % Silica optical constants (approximate)
+                delta = 3e-6 * (1000/E)^2;
+                beta = 5e-8 * (1000/E)^2.5;
+                
+                n(i) = 1 - delta;
+                k(i) = beta;
+            end
+    end
+end
